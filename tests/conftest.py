@@ -6,6 +6,9 @@ import psycopg
 import pytest
 from dotenv import load_dotenv
 import requests
+from pathlib import Path
+from dotenv import dotenv_values
+from datetime import datetime, timezone
 EVENT_RELATED_TABLES = [
                     "audit_auditlog",
                     "checkins_checkin",
@@ -198,7 +201,128 @@ def draft_event(owner_headers, db_conn):
         except Exception:
             db_conn.rollback()
             raise
-                    
+
+
+#提供独立测试环境的配置信息,读取 .env.qa 文件。
+@pytest.fixture(scope="session")
+def qa_config():
+    env_path = Path(__file__).resolve().parents[1] / ".env.qa"
+    config = dotenv_values(env_path)
+
+    assert config.get("TEST_BASE_URL") == "http://127.0.0.1:8001"
+    assert config.get("DB_HOST") == "127.0.0.1"
+    assert config.get("DB_PORT") == "5434"
+    assert config.get("DB_NAME") == "ticket_test"
+
+    return config
+
+#为写入型测试提供独立 PostgreSQL 数据库连接，用于查询预订前后的库存变化、预订状态和订单状态。
+@pytest.fixture
+def qa_db_conn(qa_config):
+    conn = psycopg.connect(
+        host=qa_config["DB_HOST"],
+        port=int(qa_config["DB_PORT"]),
+        dbname=qa_config["DB_NAME"],
+        user=qa_config["DB_USER"],
+        password=qa_config["DB_PASSWORD"],
+        autocommit=True,
+    )
+
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+#提供已经登录的用户身份凭证。调用登录接口获得 Token。
+@pytest.fixture(scope="session")
+def qa_headers(qa_config):
+    login_url = f"{qa_config['TEST_BASE_URL']}/api/v1/auth/login/"
+
+    payload = {
+        "email": qa_config["TEST_EMAIL"],
+        "password": qa_config["TEST_PASSWORD"],
+    }
+
+    response = requests.post(
+        login_url,
+        json=payload,
+        timeout=10,
+    )
+
+    assert response.status_code == 200
+
+    return {
+        "Authorization": f"Bearer {response.json()['access']}"
+    }
+
+#提供当前测试需要使用的演出和普通票种信息。
+def get_general_ticket(base_url, slug, require_on_sale=True):
+    url = f"{base_url}/api/v1/events/"
+    response = requests.get(url, timeout=10)
+
+    assert response.status_code == 200
+
+    events = response.json()["results"]
+    now = datetime.now(timezone.utc)
+
+    for event in events:
+        if event["slug"] != slug:
+            continue
+
+        sales_start = datetime.fromisoformat(
+            event["sales_start_at"]
+        )
+        sales_end = datetime.fromisoformat(
+            event["sales_end_at"]
+        )
+        event_start = datetime.fromisoformat(
+            event["start_at"]
+        )
+
+        if require_on_sale:
+            assert event["status"] == "PUBLISHED"
+            assert sales_start <= now < sales_end
+            assert now < event_start
+
+        for ticket in event["ticket_types"]:
+            if ticket["kind"] == "GENERAL":
+                return {
+                    "event_id": event["id"],
+                    "ticket_type_id": ticket["id"],
+                    "title": event["title"],
+                    "price_minor": ticket["price_minor"],
+                    "currency": ticket["currency"],
+                    "per_order_limit": ticket["per_order_limit"],
+                    "status": event["status"],
+                }
+
+    pytest.fail("未找到符合条件的普通票测试数据")
+
+
+@pytest.fixture
+def qa_general_ticket(qa_config):
+    return get_general_ticket(
+        qa_config["TEST_BASE_URL"],
+        "event-4"
+    )
+
+
+@pytest.fixture
+def qa_limited_ticket(qa_config):
+    return get_general_ticket(
+        qa_config["TEST_BASE_URL"],
+        "event-6"
+    )
+
+
+@pytest.fixture
+def qa_closed_ticket(qa_config):
+    return get_general_ticket(
+        qa_config["TEST_BASE_URL"],
+        "event-7",
+        require_on_sale=False
+    )
 
 
         
